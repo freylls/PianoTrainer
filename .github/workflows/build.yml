@@ -9,6 +9,10 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      - name: Prepare Kotlin Sources
+        run: |
+          mkdir -p app/src/main/java
+          cp *.kt app/src/main/java/
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v5
         with:
