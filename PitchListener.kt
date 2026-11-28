@@ -13,27 +13,42 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object AudioSettings {
     private const val PREFS_NAME = "piano_trainer_audio_prefs"
     private const val KEY_NOISE_THRESHOLD = "noise_threshold"
     private const val KEY_STABILITY_FRAMES = "stability_frames"
+    private const val KEY_LIVE_READOUT = "live_readout_enabled"
+    private const val KEY_CUSTOM_RUBRIC = "custom_library_rubric"
 
-    // Normalized 0.0f..1.0f (-60 dBFS to 0 dBFS). Default 0.45f
-    private val _noiseThreshold = MutableStateFlow(0.45f)
+    const val DEFAULT_THRESHOLD = 0.45f
+    const val DEFAULT_STABILITY = 3
+
+    private val _noiseThreshold = MutableStateFlow(DEFAULT_THRESHOLD)
     val noiseThreshold: StateFlow<Float> = _noiseThreshold.asStateFlow()
 
-    // Number of consecutive matching frames (~93ms each) required to trigger a note
-    private val _stabilityFrames = MutableStateFlow(3)
+    private val _stabilityFrames = MutableStateFlow(DEFAULT_STABILITY)
     val stabilityFrames: StateFlow<Int> = _stabilityFrames.asStateFlow()
+
+    private val _liveReadoutEnabled = MutableStateFlow(false)
+    val liveReadoutEnabled: StateFlow<Boolean> = _liveReadoutEnabled.asStateFlow()
+
+    // Maps MIDI number -> calibrated frequency in Hz
+    private val _customRubric = MutableStateFlow<Map<Int, Double>>(emptyMap())
+    val customRubric: StateFlow<Map<Int, Double>> = _customRubric.asStateFlow()
 
     fun init(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        _noiseThreshold.value = prefs.getFloat(KEY_NOISE_THRESHOLD, 0.45f)
-        _stabilityFrames.value = prefs.getInt(KEY_STABILITY_FRAMES, 3).coerceIn(2, 5)
+        _noiseThreshold.value = prefs.getFloat(KEY_NOISE_THRESHOLD, DEFAULT_THRESHOLD)
+        _stabilityFrames.value = prefs.getInt(KEY_STABILITY_FRAMES, DEFAULT_STABILITY).coerceIn(2, 5)
+        _liveReadoutEnabled.value = prefs.getBoolean(KEY_LIVE_READOUT, false)
+        _customRubric.value = parseRubric(prefs.getString(KEY_CUSTOM_RUBRIC, "") ?: "")
     }
 
     fun setNoiseThreshold(context: Context, value: Float) {
@@ -52,6 +67,84 @@ object AudioSettings {
             .edit()
             .putInt(KEY_STABILITY_FRAMES, clamped)
             .apply()
+    }
+
+    fun setLiveReadoutEnabled(context: Context, enabled: Boolean) {
+        _liveReadoutEnabled.value = enabled
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LIVE_READOUT, enabled)
+            .apply()
+    }
+
+    fun saveCustomRubric(context: Context, rubric: Map<Int, Double>) {
+        _customRubric.value = rubric.toSortedMap()
+        val serialized = rubric.entries.joinToString(";") { "${it.key}:${it.value}" }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_RUBRIC, serialized)
+            .apply()
+    }
+
+    fun resetAllToDefaults(context: Context) {
+        _noiseThreshold.value = DEFAULT_THRESHOLD
+        _stabilityFrames.value = DEFAULT_STABILITY
+        _liveReadoutEnabled.value = false
+        _customRubric.value = emptyMap()
+
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
+
+    /**
+     * Resolves a detected frequency using the custom remapped rubric if present,
+     * otherwise falls back to the standard NoteLibrary mapping.
+     */
+    fun resolveNote(freqHz: Double): MusicalNote? {
+        val rubric = _customRubric.value
+        if (rubric.isEmpty()) {
+            return NoteLibrary.frequencyToNote(freqHz)
+        }
+
+        val sortedAnchors = rubric.entries.sortedBy { it.value }
+        if (sortedAnchors.size == 1) {
+            val anchor = sortedAnchors.first()
+            val semitoneOffset = (12.0 * ln(freqHz / anchor.value) / ln(2.0)).roundToInt()
+            val targetMidi = anchor.key + semitoneOffset
+            return NoteLibrary.allNotes.find { it.midiNumber == targetMidi }
+                ?: NoteLibrary.frequencyToNote(freqHz)
+        }
+
+        // Interpolate/extrapolate MIDI number across calibrated anchor keys in log-frequency space
+        val lower = sortedAnchors.lastOrNull { it.value <= freqHz } ?: sortedAnchors.first()
+        val upper = sortedAnchors.firstOrNull { it.value > freqHz } ?: sortedAnchors.last()
+
+        val estimatedMidi = if (lower.key == upper.key || lower.value == upper.value) {
+            lower.key + (12.0 * ln(freqHz / lower.value) / ln(2.0)).roundToInt()
+        } else {
+            val logSpan = ln(upper.value / lower.value)
+            val ratio = ln(freqHz / lower.value) / logSpan
+            (lower.key + ratio * (upper.key - lower.key)).roundToInt()
+        }
+
+        return NoteLibrary.allNotes.minByOrNull { abs(it.midiNumber - estimatedMidi) }
+            ?.takeIf { abs(it.midiNumber - estimatedMidi) <= 1 }
+    }
+
+    private fun parseRubric(raw: String): Map<Int, Double> {
+        if (raw.isBlank()) return emptyMap()
+        return raw.split(";").mapNotNull { entry ->
+            val parts = entry.split(":")
+            if (parts.size == 2) {
+                val midi = parts[0].toIntOrNull()
+                val freq = parts[1].toDoubleOrNull()
+                if (midi != null && freq != null && freq > 0.0) midi to freq else null
+            } else {
+                null
+            }
+        }.toMap()
     }
 
     fun thresholdToRms(normalized: Float): Double {
@@ -73,8 +166,25 @@ class PitchListener {
     private val _currentLevel = MutableStateFlow(0f)
     val currentLevel: StateFlow<Float> = _currentLevel.asStateFlow()
 
+    /**
+     * Standard note listener used by QuizScreen, HexSongScreen, and Live Readout.
+     */
+    suspend fun startListening(onNoteDetected: (MusicalNote) -> Unit) {
+        startListeningDetailed { note, _ ->
+            if (note != null) {
+                onNoteDetected(note)
+            }
+        }
+    }
+
+    /**
+     * Detailed listener providing both the resolved MusicalNote and raw frequency in Hz
+     * (used by SettingsScreen for Live Readout and Library Remapping).
+     */
     @SuppressLint("MissingPermission")
-    suspend fun startListening(onNoteDetected: (MusicalNote) -> Unit) = withContext(Dispatchers.Default) {
+    suspend fun startListeningDetailed(
+        onFrameConfirmed: (note: MusicalNote?, rawFreqHz: Double) -> Unit
+    ) = withContext(Dispatchers.Default) {
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -91,8 +201,8 @@ class PitchListener {
         val buffer = ShortArray(bufferSize)
         record.startRecording()
 
-        var candidateMidi: Int? = null
-        var confirmedMidi: Int? = null
+        var candidateSemitone: Int? = null
+        var confirmedSemitone: Int? = null
         var consecutiveFrames = 0
         var silenceFrames = 0
 
@@ -101,31 +211,31 @@ class PitchListener {
                 val read = record.read(buffer, 0, bufferSize)
                 if (read > 0) {
                     val freq = detectPitchStable(buffer, read, sampleRate)
-                    val note = freq?.let { NoteLibrary.frequencyToNote(it) }
                     val requiredFrames = AudioSettings.stabilityFrames.value
 
-                    if (note != null) {
+                    if (freq != null) {
                         silenceFrames = 0
-                        if (note.midiNumber == candidateMidi) {
+                        // Quantize raw frequency to nearest semitone index for stability tracking
+                        val rawSemitone = (69.0 + 12.0 * (ln(freq / 440.0) / ln(2.0))).roundToInt()
+
+                        if (rawSemitone == candidateSemitone) {
                             consecutiveFrames++
-                            // Trigger once when stability threshold is reached
-                            if (consecutiveFrames == requiredFrames && note.midiNumber != confirmedMidi) {
-                                confirmedMidi = note.midiNumber
+                            if (consecutiveFrames == requiredFrames && rawSemitone != confirmedSemitone) {
+                                confirmedSemitone = rawSemitone
+                                val resolvedNote = AudioSettings.resolveNote(freq)
                                 withContext(Dispatchers.Main) {
-                                    onNoteDetected(note)
+                                    onFrameConfirmed(resolvedNote, freq)
                                 }
                             }
                         } else {
-                            // Pitch shifted: restart stability counter for the new candidate
-                            candidateMidi = note.midiNumber
+                            candidateSemitone = rawSemitone
                             consecutiveFrames = 1
                         }
                     } else {
                         silenceFrames++
-                        // Allow 1 brief dropped frame without losing lock; reset after 3 quiet frames
                         if (silenceFrames > 3) {
-                            candidateMidi = null
-                            confirmedMidi = null
+                            candidateSemitone = null
+                            confirmedSemitone = null
                             consecutiveFrames = 0
                         }
                     }
@@ -139,7 +249,6 @@ class PitchListener {
     }
 
     private fun detectPitchStable(buffer: ShortArray, length: Int, sampleRate: Int): Double? {
-        // 1. Noise gate check
         var sumSquares = 0.0
         for (i in 0 until length) {
             val sample = buffer[i] / 32768.0
@@ -151,7 +260,6 @@ class PitchListener {
         val minRms = AudioSettings.thresholdToRms(AudioSettings.noiseThreshold.value)
         if (rms < minRms) return null
 
-        // 2. Normalized Square Difference Function (NSDF)
         val minLag = sampleRate / 1200 // ~1200 Hz (D6)
         val maxLag = sampleRate / 65   // ~65 Hz (C2)
         val upperLag = minOf(maxLag, length / 2)
@@ -174,10 +282,8 @@ class PitchListener {
             }
         }
 
-        // Reject non-harmonic sounds (speech, bumps, rustling)
         if (globalMax < 0.82) return null
 
-        // 3. First-peak selection (McLeod method) to prevent octave-down jumps
         val peakThreshold = globalMax * 0.85
         var bestLag = -1
         for (lag in (minLag + 1) until upperLag) {
@@ -192,7 +298,6 @@ class PitchListener {
 
         if (bestLag <= 0) return null
 
-        // 4. Parabolic interpolation for sub-sample frequency precision
         val refinedLag = if (bestLag in (minLag + 1) until upperLag) {
             val y1 = nsdfValues[bestLag - 1]
             val y2 = nsdfValues[bestLag]
