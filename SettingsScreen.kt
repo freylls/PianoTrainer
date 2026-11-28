@@ -2,7 +2,9 @@ package com.example.pianotrainer.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.pianotrainer.audio.AudioSettings
 import com.example.pianotrainer.audio.PitchListener
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
@@ -39,6 +42,7 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
@@ -48,6 +52,7 @@ fun SettingsScreen(
             fontWeight = FontWeight.Bold
         )
 
+        // 1. Background Noise Calibration Card
         Card(
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -129,7 +134,8 @@ fun SettingsScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "Threshold: ${(threshold * 100).toInt()}%",
@@ -143,6 +149,52 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // 2. Pitch Stability Card
+        Card(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Pitch Stability",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = when (stabilityFrames) {
+                            2 -> "Fast (~185 ms)"
+                            3 -> "Balanced (~280 ms)"
+                            4 -> "Strict (~370 ms)"
+                            else -> "Max (~465 ms)"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Text(
+                    text = "Higher stability requires a note to ring steadily for longer, ignoring brief background spikes and hammer thuds.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Slider(
+                    value = stabilityFrames.toFloat(),
+                    onValueChange = { AudioSettings.setStabilityFrames(context, it.roundToInt()) },
+                    valueRange = 2f..5f,
+                    steps = 2
+                )
             }
         }
 
