@@ -27,6 +27,7 @@ fun SettingsScreen(
     val currentLevel by pitchListener.currentLevel.collectAsState()
     val threshold by AudioSettings.noiseThreshold.collectAsState()
     val isAboveThreshold = currentLevel >= threshold
+    val stabilityFrames by AudioSettings.stabilityFrames.collectAsState()
 
     // Automatically listen while on Settings; stops & releases mic when leaving
     LaunchedEffect(hasMicPermission) {
